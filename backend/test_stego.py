@@ -11,7 +11,7 @@ import warnings
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from envelope import canonical_metadata_hash
+from envelope import canonical_metadata_hash, pack_envelope
 from metadata_errors import (
     METADATA_INVALID_FIELD,
     METADATA_OVERSIZED,
@@ -20,10 +20,16 @@ from metadata_errors import (
 )
 from metrics import collector as metrics_collector
 from stego import (
+    MAX_EXTRACT_SCAN_FRAMES,
     MAX_VIDEO_FRAME_PIXELS,
     StegoError,
     StegoLimitExceededError,
+    VideoInfo,
+    _bytes_to_bits,
+    _embed_border_bits,
+    _embed_lsb_bits,
     _embed_metadata_process,
+    _extract_border_bits_from_frame,
     _extract_metadata_process,
     _init_stego_worker,
     _probe_video,
@@ -323,6 +329,116 @@ class SteganographyTest(unittest.TestCase):
             self.assertFalse(body["ok"])
             self.assertEqual(body["error"]["code"], METADATA_OVERSIZED)
             self.assertEqual(body["error"]["message"], err.message)
+
+    @staticmethod
+    def _make_fake_decode_process(raw_frames: bytes) -> MagicMock:
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(raw_frames)
+        proc.stdin = None
+        proc.stderr = io.BytesIO(b"")
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        return proc
+
+    def test_extract_scans_each_frame_once_for_multi_frame_border_payload(self) -> None:
+        import numpy as np
+
+        width, height = 36, 36
+        metadata = {
+            "protocol": "harpocrates",
+            "version": 2,
+            "tier": "silent",
+            "sourceHash": "aa" * 32,
+            "proofId": "bb" * 32,
+            "timestamp": "2026-06-18T00:00:00.000Z",
+            "fileName": "synthetic.mp4",
+        }
+        bits = _bytes_to_bits(pack_envelope(metadata, version=2))
+        raw_chunks: list[bytes] = []
+        cursor = 0
+        while cursor < len(bits):
+            frame = np.zeros((height, width, 3), dtype=np.uint8)
+            cursor = _embed_border_bits(frame, bits, cursor)
+            raw_chunks.append(frame.tobytes())
+        expected_frames = len(raw_chunks)
+        self.assertGreater(expected_frames, 1)
+
+        fake_info = VideoInfo(width=width, height=height, fps="30/1", frame_count=expected_frames)
+        fake_proc = self._make_fake_decode_process(b"".join(raw_chunks))
+
+        with patch("stego._require", return_value="ffmpeg"), patch(
+            "stego._probe_video", return_value=fake_info
+        ), patch("stego._start_decode", return_value=fake_proc), patch(
+            "stego._extract_border_bits_from_frame",
+            wraps=_extract_border_bits_from_frame,
+        ) as border_spy:
+            extracted = _extract_metadata_process("synthetic.mp4")
+
+        self.assertEqual(extracted, metadata)
+        # Incremental scan: each decoded frame is inspected once, not rescanned O(N^2).
+        self.assertEqual(border_spy.call_count, expected_frames)
+
+    def test_extract_lsb_fallback_works_within_frame_cap(self) -> None:
+        import numpy as np
+
+        width, height = 64, 64
+        metadata = {
+            "protocol": "harpocrates",
+            "version": 2,
+            "tier": "silent",
+            "sourceHash": "cc" * 32,
+            "proofId": "dd" * 32,
+            "timestamp": "2026-06-18T00:00:00.000Z",
+            "fileName": "lsb.mp4",
+        }
+        bits = _bytes_to_bits(pack_envelope(metadata, version=2))
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        _embed_lsb_bits(frame, bits)
+        # Second blank frame ensures EOF occurs after multiple frames within cap.
+        blank = np.zeros((height, width, 3), dtype=np.uint8)
+
+        fake_info = VideoInfo(width=width, height=height, fps="30/1", frame_count=2)
+        fake_proc = self._make_fake_decode_process(frame.tobytes() + blank.tobytes())
+
+        with patch("stego._require", return_value="ffmpeg"), patch(
+            "stego._probe_video", return_value=fake_info
+        ), patch("stego._start_decode", return_value=fake_proc):
+            extracted = _extract_metadata_process("lsb.mp4", max_scan_frames=5)
+
+        self.assertEqual(extracted, metadata)
+
+    def test_extract_returns_none_at_exact_scan_frame_cap(self) -> None:
+        width, height = 16, 16
+        cap = 4
+        frame_bytes = bytes(width * height * 3)
+        fake_info = VideoInfo(width=width, height=height, fps="30/1", frame_count=cap)
+        fake_proc = self._make_fake_decode_process(frame_bytes * cap)
+
+        with patch("stego._require", return_value="ffmpeg"), patch(
+            "stego._probe_video", return_value=fake_info
+        ), patch("stego._start_decode", return_value=fake_proc):
+            self.assertIsNone(_extract_metadata_process("blank.mp4", max_scan_frames=cap))
+
+    def test_extract_raises_limit_error_past_scan_frame_cap(self) -> None:
+        width, height = 16, 16
+        cap = 4
+        frame_bytes = bytes(width * height * 3)
+        # Stream reports a huge frame count and supplies more frames than the cap.
+        fake_info = VideoInfo(width=width, height=height, fps="30/1", frame_count=100_000)
+        fake_proc = self._make_fake_decode_process(frame_bytes * (cap + 10))
+        read_spy = MagicMock(wraps=fake_proc.stdout.read)
+        fake_proc.stdout.read = read_spy
+
+        with patch("stego._require", return_value="ffmpeg"), patch(
+            "stego._probe_video", return_value=fake_info
+        ), patch("stego._start_decode", return_value=fake_proc):
+            with self.assertRaises(StegoLimitExceededError) as ctx:
+                _extract_metadata_process("long.mp4", max_scan_frames=cap)
+
+        self.assertIn(f"maximum scanned frame limit ({cap})", str(ctx.exception))
+        # Stopped immediately upon seeing the first frame past the cap.
+        self.assertEqual(read_spy.call_count, cap + 1)
+        self.assertEqual(MAX_EXTRACT_SCAN_FRAMES, 240)
 
 
 if __name__ == "__main__":
